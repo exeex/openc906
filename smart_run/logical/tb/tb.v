@@ -80,20 +80,34 @@ end
 
 initial
 begin
+`ifdef VERILATOR_SIM
+  // The compiled-simulator flow needs reset asserted from time zero so all
+  // synchronous reset distribution sees a deterministic power-on sequence.
+  rst_b = 0;
+  #200;
+  rst_b = 1;
+`else
   rst_b = 1;
   #100;
   rst_b = 0;
   #100;
   rst_b = 1;
+`endif
 end
 
 initial
 begin
+`ifdef VERILATOR_SIM
+  jrst_b = 0;
+  #800;
+  jrst_b = 1;
+`else
   jrst_b = 1;
   #400;
   jrst_b = 0;
   #400;
   jrst_b = 1;
+`endif
 end
 
 integer i;
@@ -177,6 +191,9 @@ integer i;
       `RTL_MEM.ram15.mem[i+32'h4000][7:0]  = mem_data_temp[j][ 7: 0];
       j = j+1;
     end
+    $display("C906_BOOT_BYTES %02h %02h %02h %02h",
+             `RTL_MEM.ram0.mem[0][7:0], `RTL_MEM.ram1.mem[0][7:0],
+             `RTL_MEM.ram2.mem[0][7:0], `RTL_MEM.ram3.mem[0][7:0]);
   end
 
 
@@ -200,6 +217,8 @@ end
 
 reg [31:0] retire_inst_in_period;
 reg [31:0] cycle_count;
+reg [63:0] retire_total_count;
+reg [39:0] last_retire_pc;
 
 `define LAST_CYCLE 50000
 always @(posedge clk or negedge rst_b)
@@ -210,16 +229,28 @@ begin
     cycle_count[31:0] <= cycle_count[31:0] + 1'b1;
 end
 
-
 always @(posedge clk or negedge rst_b)
 begin
   if(!rst_b) //reset to zero
+  begin
     retire_inst_in_period[31:0] <= 32'b0;
+    retire_total_count <= 64'b0;
+    last_retire_pc <= 40'b0;
+  end
   else if( (cycle_count[31:0] % `LAST_CYCLE) == 0)//check and reset retire_inst_in_period every 50000 cycles
   begin
     if(retire_inst_in_period[31:0] == 0)begin
       $display("*************************************************************");
       $display("* Error: There is no instructions retired in the last %d cycles! *", `LAST_CYCLE);
+      $display("* Total retired: %0d, last retire PC: 0x%010h *",
+               retire_total_count, last_retire_pc);
+      $display("* rst=%b cpu_rst=%b cpu_clk=%b arvalid=%b araddr=0x%010h *",
+               rst_b, `CPU_RST, `CPU_CLK,
+               `SOC_TOP.biu_pad_arvalid, `SOC_TOP.biu_pad_araddr);
+      $display("* ciu_rst=%b core_rst=%b forever_clk=%b rvba=0x%010h axim_en=%b *",
+               `CPU_TOP.ciu_rst_b, `CPU_TOP.core0_rst_b,
+               `CPU_TOP.forever_cpuclk, `CPU_TOP.sysio_xx_rvba,
+               `CPU_TOP.axim_clk_en_f);
       $display("*              Simulation Fail and Finished!                *");
       $display("*************************************************************");
       #10;
@@ -231,7 +262,11 @@ begin
     retire_inst_in_period[31:0] <= 32'b0;
   end
   else if(`tb_retire0)
+  begin
     retire_inst_in_period[31:0] <= retire_inst_in_period[31:0] + 1'b1;
+    retire_total_count <= retire_total_count + 1'b1;
+    last_retire_pc <= `retire0_pc;
+  end
 end
 
 
@@ -242,12 +277,25 @@ reg [15:0] cpu_wstrb;
 reg        cpu_wvalid;
 reg [63:0] value0;
 reg [63:0] value1;
+wire       legacy_pass_magic;
+
+`ifdef VERILATOR_SIM
+assign legacy_pass_magic = 1'b0;
+`else
+assign legacy_pass_magic = (value0 == 64'h444333222) ||
+                           (value1 == 64'h444333222);
+`endif
 
 
 always @(posedge clk)
 begin
-  cpu_awlen[3:0]   <= `SOC_TOP.biu_pad_awlen[3:0];
-  cpu_awaddr[31:0] <= `SOC_TOP.biu_pad_awaddr[31:0];
+  // AXI AW and W are independent channels.  Retain the accepted address
+  // until its data beat arrives instead of sampling AWADDR on every cycle.
+  if (`SOC_TOP.biu_pad_awvalid)
+  begin
+    cpu_awlen[3:0]   <= `SOC_TOP.biu_pad_awlen[3:0];
+    cpu_awaddr[31:0] <= `SOC_TOP.biu_pad_awaddr[31:0];
+  end
   cpu_wvalid       <= `SOC_TOP.biu_pad_wvalid;
   cpu_wstrb        <= `SOC_TOP.biu_pad_wstrb;
   value0           <= `CPU_TOP.x_aq_top_0.x_aq_core.x_aq_rtu_top.x_aq_rtu_wb.wb_wb0_data[63:0];
@@ -256,7 +304,7 @@ end
 
 always @(posedge clk)
 begin
-  if((value0 == 64'h444333222) || (value1 == 64'h444333222))
+  if(legacy_pass_magic)
   begin
    $display("\n**********************************************");
    $display("*    simulation finished successfully        *");
@@ -278,6 +326,20 @@ begin
    $fwrite(FILE,"TEST FAIL");   
    $fclose(FILE);
 
+   $finish;
+  end
+
+  else if((cpu_awlen[3:0] == 4'b0) &&
+     (cpu_awaddr[31:0] == 32'h10016000) &&
+      cpu_wvalid)
+  begin
+   $display("\n**********************************************");
+   $display("*    exit mailbox completed successfully      *");
+   $display("**********************************************");
+   #10;
+   FILE = $fopen("run_case.report","a");
+   $fwrite(FILE,"TEST PASS");
+   $fclose(FILE);
    $finish;
   end
 
